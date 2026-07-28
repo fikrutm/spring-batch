@@ -22,13 +22,19 @@ import org.springframework.batch.core.job.builder.JobBuilder
 import org.springframework.batch.core.repository.JobRepository
 import org.springframework.batch.core.step.builder.StepBuilder
 import org.springframework.batch.item.database.JdbcBatchItemWriter
+import org.springframework.batch.item.database.JdbcCursorItemReader
 import org.springframework.batch.item.database.builder.JdbcBatchItemWriterBuilder
+import org.springframework.batch.item.database.builder.JdbcCursorItemReaderBuilder
 import org.springframework.batch.item.xml.StaxEventItemReader
+import org.springframework.batch.item.xml.StaxEventItemWriter
 import org.springframework.batch.item.xml.builder.StaxEventItemReaderBuilder
+import org.springframework.batch.item.xml.builder.StaxEventItemWriterBuilder
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.core.io.Resource
+import org.springframework.core.io.WritableResource
+import org.springframework.jdbc.core.RowMapper
 import org.springframework.oxm.jaxb.Jaxb2Marshaller
 import org.springframework.transaction.PlatformTransactionManager
 import javax.sql.DataSource
@@ -59,7 +65,17 @@ class BatchConfig {
     // ---------------------------------------------------------------------
     // Step 2: the main chunk-oriented read/validate/write step.
     // ---------------------------------------------------------------------
-    @Bean
+    /**
+     * `destroyMethod = ""` disables Spring's automatic destroy-method
+     * inference. Without it, the container detects StaxEventItemReader's
+     * public `close()` method and invokes it again at ApplicationContext
+     * shutdown - but Spring Batch's own step lifecycle already called
+     * `close()` once at the end of personStep, which resets internal state.
+     * The second, redundant close then throws. Any `@Bean`-declared
+     * ItemStream (reader or writer) needs this - see itPersonItemReader and
+     * itPersonItemWriter below for the same fix.
+     */
+    @Bean(destroyMethod = "")
     fun personItemReader(
         @Value("\${app.input.resource:classpath:input/persons.xml}") inputResource: Resource
     ): StaxEventItemReader<Person> {
@@ -87,7 +103,7 @@ class BatchConfig {
     fun personItemWriter(dataSource: DataSource): JdbcBatchItemWriter<Person> {
         return JdbcBatchItemWriterBuilder<Person>()
             .dataSource(dataSource)
-            .sql("INSERT INTO person (name, salary) VALUES (:name, :salary)")
+            .sql("INSERT INTO person (name, salary, department) VALUES (:name, :salary, :department)")
             .beanMapped()
             .build()
     }
@@ -158,6 +174,72 @@ class BatchConfig {
     }
 
     // ---------------------------------------------------------------------
+    // Step 5: read IT-department persons back out of the `person` table and
+    // write them to person_it_only.xml. Runs after salarySummaryStep, so it
+    // only ever sees a fully staged table (personStep genuinely completed).
+    // ---------------------------------------------------------------------
+    @Bean(destroyMethod = "")
+    fun itPersonItemReader(dataSource: DataSource): JdbcCursorItemReader<Person> {
+        val rowMapper = RowMapper<Person> { rs, _ ->
+            Person(
+                name = rs.getString("name"),
+                salary = rs.getBigDecimal("salary"),
+                department = rs.getString("department")
+            )
+        }
+
+        return JdbcCursorItemReaderBuilder<Person>()
+            .name("itPersonItemReader")
+            .dataSource(dataSource)
+            // "IT" is a fixed literal, not user input, so inlining it is safe here.
+            .sql("SELECT name, salary, department FROM person WHERE department = 'IT' ORDER BY id")
+            .rowMapper(rowMapper)
+            .build()
+    }
+
+    @Bean(destroyMethod = "")
+    fun itPersonItemWriter(
+        @Value("\${app.output.resource:file:output/person_it_only.xml}") outputResource: WritableResource
+    ): StaxEventItemWriter<Person> {
+        val marshaller = Jaxb2Marshaller().apply {
+            setClassesToBeBound(Person::class.java)
+        }
+
+        // StaxEventItemWriter creates the output file itself but not its parent
+        // directory - create it up front so a fresh checkout doesn't fail on a
+        // missing `output/` folder.
+        outputResource.file.parentFile?.mkdirs()
+
+        return StaxEventItemWriterBuilder<Person>()
+            .name("itPersonItemWriter")
+            .resource(outputResource)
+            .marshaller(marshaller)
+            .rootTagName("persons")
+            .overwriteOutput(true)
+            .build()
+    }
+
+    @Bean
+    fun exportItPersonsStep(
+        jobRepository: JobRepository,
+        transactionManager: PlatformTransactionManager,
+        itPersonItemReader: JdbcCursorItemReader<Person>,
+        itPersonItemWriter: StaxEventItemWriter<Person>,
+        stepListener: PersonStepListener,
+        readListener: PersonItemReadListener,
+        writeListener: PersonItemWriteListener
+    ): Step {
+        return StepBuilder("exportItPersonsStep", jobRepository)
+            .chunk<Person, Person>(CHUNK_SIZE, transactionManager)
+            .reader(itPersonItemReader)
+            .writer(itPersonItemWriter)
+            .listener(stepListener)
+            .listener(readListener)
+            .listener(writeListener)
+            .build()
+    }
+
+    // ---------------------------------------------------------------------
     // Job: conditional flow driven by ExitStatus, plus a JobParametersValidator
     // and an explicit, restart-aware STOPPED transition.
     // ---------------------------------------------------------------------
@@ -168,6 +250,7 @@ class BatchConfig {
         personStep: Step,
         notifyOnSkipsStep: Step,
         salarySummaryStep: Step,
+        exportItPersonsStep: Step,
         jobCompletionListener: JobCompletionListener,
         jobParametersValidator: PersonSalaryJobParametersValidator
     ): Job {
@@ -192,6 +275,8 @@ class BatchConfig {
             .from(personStep).on(ExitCodes.COMPLETED_WITH_SKIPS).to(notifyOnSkipsStep).next(salarySummaryStep)
             // Only a genuinely clean COMPLETED (no skips) reaches this wildcard now.
             .from(personStep).on("*").to(salarySummaryStep)
+            // Both paths above converge at salarySummaryStep; export runs after it either way.
+            .from(salarySummaryStep).on("*").to(exportItPersonsStep)
             .end()
             .build()
     }

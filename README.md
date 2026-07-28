@@ -25,25 +25,39 @@ java -jar build/libs/person-salary-batch-1.0.0.jar
 ```
 validateInputStep  →  personStep  →  (branch on personStep's ExitStatus)
   (Tasklet:            (chunk step:      │
-   fail fast if          read/validate/   ├── STOPPED             → stopAndRestart(personStep)
-   file missing)         write, skip      │
-                         invalid rows)    ├── COMPLETED WITH SKIPS → notifyOnSkipsStep → salarySummaryStep
-                                          │
-                                          └── COMPLETED (no skips) → salarySummaryStep
-
-  (FAILED isn't wired explicitly - Spring Batch's default behavior already
-   ends the job as FAILED when no transition matches a step's exit status.)
+   fail fast if          read all of       ├── STOPPED             → stopAndRestart(personStep)
+   file missing)         persons.xml,      │
+                         validate, stage   ├── COMPLETED WITH SKIPS → notifyOnSkipsStep → salarySummaryStep
+                         to `person`       │
+                         table, skip       └── COMPLETED (no skips) → salarySummaryStep
+                         invalid rows)
+                                                                            │
+                                                        (either path converges here)
+                                                                            ▼
+                                                                   salarySummaryStep
+                                                                            │
+                                                                            ▼
+                                                                   exportItPersonsStep
+                                                             (read department='IT' from
+                                                              `person` table, write to
+                                                              person_it_only.xml)
 ```
 
 - **validateInputStep** (Tasklet) — fails fast if the input file is missing/empty.
 - **personStep** (chunk, size 3) — `StaxEventItemReader` + JAXB → `PersonProcessor`
   (validates salary, throws `InvalidSalaryException` for skippable rows) →
-  `JdbcBatchItemWriter` (persists valid rows to the `person` table).
+  `JdbcBatchItemWriter` (persists valid rows, including `department`, to the
+  `person` table).
 - **notifyOnSkipsStep** (Tasklet) — only runs when personStep's ExitStatus is
   `COMPLETED WITH SKIPS`; a stand-in for paging/alerting.
 - **salarySummaryStep** (Tasklet) — **owns the aggregation**. Queries the
   `person` table for count/sum and writes the result into the Job's
   `ExecutionContext`. Only reached if personStep actually completed.
+- **exportItPersonsStep** (chunk, size 3) — `JdbcCursorItemReader` selects
+  `WHERE department = 'IT'` from the now-staged `person` table, and
+  `StaxEventItemWriter` writes those rows to `person_it_only.xml`
+  (`app.output.resource`, default `file:output/person_it_only.xml`). Runs
+  after `salarySummaryStep`, so it only ever reads a fully staged table.
 
 ## Why aggregation moved to a Tasklet (not a listener)
 
@@ -157,6 +171,14 @@ In a real project, prefer Flyway or Liquibase over hand-run/auto-init SQL
 scripts entirely - schema changes become versioned and repeatable, and
 you can't accidentally re-run a destructive script against production data.
 
+**Schema evolution note**: `schema.sql` uses `CREATE TABLE IF NOT EXISTS`,
+which is a no-op if the table already exists - so if you already ran this
+project against a persistent database *before* the `department` column was
+added, re-running `schema.sql` won't retroactively add it. You'd need
+`ALTER TABLE person ADD COLUMN department VARCHAR(100);` (or, better, a
+proper Flyway/Liquibase migration) against that existing database. The demo's
+in-memory H2 is unaffected since it starts fresh every run.
+
 ### The ExitStatus wildcard gotcha (fixed)
 
 An earlier version of `BatchConfig`'s job flow had:
@@ -186,6 +208,36 @@ the wildcard:
 
 Now a failed `personStep` ends the job cleanly and restartably; only a
 genuinely clean `COMPLETED` falls through to the `"*"` transition.
+
+### Two StaxEventItemWriter gotchas (fixed)
+
+Wiring `exportItPersonsStep`'s XML output surfaced two Spring/Spring Batch
+traps worth knowing about generally, not just for this project:
+
+- **`StaxEventItemWriterBuilder.resource(...)` needs `WritableResource`, not
+  `Resource`.** Most Spring Batch item readers/writers accept the plain
+  `Resource` interface, but writers that need to open a stream for writing
+  require the narrower `WritableResource`. `itPersonItemWriter`'s `@Value`
+  parameter is typed as `WritableResource` directly - Spring's `ResourceEditor`
+  (registered for `Resource`) is still found via assignability when the
+  target type is a subtype, so `file:...` paths resolve correctly. A
+  `classpath:...` path would fail here, which is intentional: classpath
+  resources aren't writable, and `app.output.resource` must always be a
+  `file:` location.
+- **`@Bean`-declared `ItemStream`s get double-closed.** Any reader/writer
+  that implements `ItemStream` (like `StaxEventItemReader`,
+  `StaxEventItemWriter`, `JdbcCursorItemReader`) exposes a public `close()`
+  method. When such a component is declared as its own `@Bean`, Spring's
+  container *also* auto-detects that `close()` method and invokes it again
+  at `ApplicationContext` shutdown - but Spring Batch's own step lifecycle
+  already called `close()` once at the end of the step, which resets
+  internal state. The second, redundant close then throws
+  (`StaxEventItemWriter` specifically NPEs trying to flush an
+  already-nulled `Writer`). Every `@Bean`-declared `ItemStream` in this
+  project (`personItemReader`, `itPersonItemReader`, `itPersonItemWriter`)
+  uses `@Bean(destroyMethod = "")` to opt out of that auto-inference -
+  Spring Batch's own reference docs call this out as required whenever you
+  expose an `ItemStream` as a plain bean rather than through `@StepScope`.
 
 ## Other best practices baked in
 
@@ -268,8 +320,16 @@ src/test/kotlin/com/example/batch/
   `>> STEP overriding ExitStatus -> COMPLETED WITH SKIPS`.
 - `ALERT -> personStep completed with 1 skipped record(s) ...` from notifyOnSkipsStep.
 - `SUMMARY -> persons written=7 totalSalary=508450` from salarySummaryStep.
+- `READ ->`/`WRITE ->` again from exportItPersonsStep, then
+  `>> STEP FINISHED: exportItPersonsStep | status=COMPLETED read=4 written=4 ...`
+  — the 4 staged IT-department persons (Carla was IT too, but skipped earlier
+  and never staged).
 - Final `JOB FINISHED` block: `BatchStatus: COMPLETED`, `ExitStatus: COMPLETED WITH SKIPS`,
   followed by the salary summary read back from the Job ExecutionContext.
+
+After a run, `output/person_it_only.xml` contains the 4 IT-department persons
+(Alice Johnson, David Lee, Frank Miller, Henry Adams) in the same
+`<persons><person>...</person></persons>` shape as the input file.
 
 Run with `--app.input.resource=classpath:input/persons-high-invalid-rate.xml`
 to instead see the circuit breaker fire, the job end as `BatchStatus: STOPPED`
