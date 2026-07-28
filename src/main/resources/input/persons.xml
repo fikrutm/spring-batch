@@ -3,33 +3,41 @@
     <person>
         <name>Alice Johnson</name>
         <salary>72000</salary>
+        <department>IT</department>
     </person>
     <person>
         <name>Bob Smith</name>
         <salary>65500</salary>
+        <department>Sales</department>
     </person>
     <person>
         <name>Carla Diaz</name>
         <salary>-15000</salary>
+        <department>IT</department>
     </person>
     <person>
         <name>David Lee</name>
         <salary>81250</salary>
+        <department>IT</department>
     </person>
     <person>
         <name>Emma Wilson</name>
         <salary>58000</salary>
+        <department>Marketing</department>
     </person>
     <person>
         <name>Frank Miller</name>
         <salary>93000</salary>
+        <department>IT</department>
     </person>
     <person>
         <name>Grace Park</name>
         <salary>67500</salary>
+        <department>Finance</department>
     </person>
     <person>
         <name>Henry Adams</name>
         <salary>71200</salary>
+        <department>IT</department>
     </person>
 </persons>

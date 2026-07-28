@@ -12,6 +12,7 @@ import java.math.BigDecimal
  * <person>
  *     <name>Jane Doe</name>
  *     <salary>65000</salary>
+ *     <department>IT</department>
  * </person>
  *
  * Every constructor parameter has a default value, so Kotlin generates a
@@ -25,5 +26,8 @@ data class Person(
     var name: String = "",
 
     @field:XmlElement(name = "salary")
-    var salary: BigDecimal? = null
+    var salary: BigDecimal? = null,
+
+    @field:XmlElement(name = "department")
+    var department: String? = null
 )

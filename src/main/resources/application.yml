@@ -19,7 +19,7 @@ spring:
       # exactly what breaks restart. Initialize a persistent DB's Batch
       # schema ONCE (manually, or via Flyway/Liquibase), then leave this as
       # "embedded" or set it to "never".
-      initialize-schema: embedded
+      initialize-schema: always
 
   datasource:
     url: jdbc:postgresql://localhost:5432/mydb
@@ -36,6 +36,11 @@ app:
     # Override on the command line to try the STOPPED demo, e.g.:
     # --app.input.resource=classpath:input/persons-high-invalid-rate.xml
     resource: classpath:input/persons.xml
+  output:
+    # Where exportItPersonsStep writes IT-department persons after they're
+    # staged in the `person` table. Must be a writable (file:) location -
+    # unlike the input, this can't be a classpath: resource.
+    resource: file:output/person_it_only.xml
   batch:
     # Fraction (0.0-1.0) of skipped-to-read records above which PersonChunkListener
     # requests a graceful stop instead of continuing (or blowing past skipLimit).

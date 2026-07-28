@@ -15,7 +15,7 @@ class PersonSalaryJobTest {
     lateinit var jobLauncherTestUtils: JobLauncherTestUtils
 
     @Test
-    fun `job completes with skips and produces a salary summary`() {
+    fun `job stages all persons, sums salary, and exports IT-only persons`() {
         val jobExecution = jobLauncherTestUtils.launchJob()
 
         assertThat(jobExecution.exitStatus.exitCode).isEqualTo(ExitCodes.COMPLETED_WITH_SKIPS)
@@ -25,8 +25,17 @@ class PersonSalaryJobTest {
         assertThat(personStepExecution.readCount).isEqualTo(8)   // all persons in the XML
         assertThat(personStepExecution.writeCount).isEqualTo(7)  // 8 - 1 skipped
 
-        // notifyOnSkipsStep and salarySummaryStep should both have run, in that order.
+        // persons.xml has 5 IT-tagged persons (Alice, Carla, David, Frank, Henry);
+        // Carla is skipped for an invalid salary and never staged, so only 4 IT
+        // rows should make it into person_it_only.xml.
+        val exportStepExecution = jobExecution.stepExecutions.first { it.stepName == "exportItPersonsStep" }
+        assertThat(exportStepExecution.readCount).isEqualTo(4)
+        assertThat(exportStepExecution.writeCount).isEqualTo(4)
+
+        // All steps should have run, in this order.
         val ranSteps = jobExecution.stepExecutions.map { it.stepName }
-        assertThat(ranSteps).containsSequence("notifyOnSkipsStep", "salarySummaryStep")
+        assertThat(ranSteps).containsSequence(
+            "validateInputStep", "personStep", "notifyOnSkipsStep", "salarySummaryStep", "exportItPersonsStep"
+        )
     }
 }

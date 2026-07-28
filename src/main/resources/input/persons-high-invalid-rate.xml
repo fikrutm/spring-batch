@@ -11,25 +11,31 @@
     <person>
         <name>Grace Park</name>
         <salary>-10000</salary>
+        <department>Finance</department>
     </person>
     <person>
         <name>Henry Adams</name>
         <salary>-20000</salary>
+        <department>IT</department>
     </person>
     <person>
         <name>Irene Novak</name>
         <salary>-30000</salary>
+        <department>IT</department>
     </person>
     <person>
         <name>Ian Cole</name>
         <salary>50000</salary>
+        <department>Sales</department>
     </person>
     <person>
         <name>Julia Ford</name>
         <salary>60000</salary>
+        <department>IT</department>
     </person>
     <person>
         <name>Kevin Hall</name>
         <salary>70000</salary>
+        <department>Marketing</department>
     </person>
 </persons>
