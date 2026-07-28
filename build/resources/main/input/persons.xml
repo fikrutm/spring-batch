@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<persons>
+    <person>
+        <name>Alice Johnson</name>
+        <salary>72000</salary>
+    </person>
+    <person>
+        <name>Bob Smith</name>
+        <salary>65500</salary>
+    </person>
+    <person>
+        <name>Carla Diaz</name>
+        <salary>-15000</salary>
+    </person>
+    <person>
+        <name>David Lee</name>
+        <salary>81250</salary>
+    </person>
+    <person>
+        <name>Emma Wilson</name>
+        <salary>58000</salary>
+    </person>
+    <person>
+        <name>Frank Miller</name>
+        <salary>93000</salary>
+    </person>
+    <person>
+        <name>Grace Park</name>
+        <salary>67500</salary>
+    </person>
+    <person>
+        <name>Henry Adams</name>
+        <salary>71200</salary>
+    </person>
+</persons>

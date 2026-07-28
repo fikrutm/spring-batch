@@ -1,0 +1,16 @@
+-- Reference only - NOT auto-executed. H2's `AUTO_INCREMENT` syntax in
+-- schema.sql isn't valid PostgreSQL. Spring Boot's schema.sql auto-init only
+-- ever runs against embedded databases anyway (spring.sql.init.mode defaults
+-- to "embedded"), so against a real Postgres instance you must apply this
+-- once yourself, e.g.:
+--
+--   psql "your-jdbc-url-minus-jdbc-prefix" -f src/main/resources/schema-postgresql.sql.example
+--
+-- In a real project, prefer a migration tool (Flyway/Liquibase) over
+-- hand-run scripts so schema changes are versioned and repeatable.
+
+CREATE TABLE IF NOT EXISTS person (
+    id     BIGSERIAL PRIMARY KEY,
+    name   VARCHAR(255)   NOT NULL,
+    salary DECIMAL(19, 2) NOT NULL
+);

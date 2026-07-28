@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Point app.input.resource at this file to see the skip-ratio circuit
+  breaker fire: the first chunk (size 3) is 100% invalid, which exceeds the
+  default 50% threshold, so PersonChunkListener requests a graceful stop
+  after that chunk - Ian Cole, Julia Ford, and Kevin Hall are never read.
+
+  ./gradlew bootRun --args='--app.input.resource=classpath:input/persons-high-invalid-rate.xml'
+-->
+<persons>
+    <person>
+        <name>Grace Park</name>
+        <salary>-10000</salary>
+    </person>
+    <person>
+        <name>Henry Adams</name>
+        <salary>-20000</salary>
+    </person>
+    <person>
+        <name>Irene Novak</name>
+        <salary>-30000</salary>
+    </person>
+    <person>
+        <name>Ian Cole</name>
+        <salary>50000</salary>
+    </person>
+    <person>
+        <name>Julia Ford</name>
+        <salary>60000</salary>
+    </person>
+    <person>
+        <name>Kevin Hall</name>
+        <salary>70000</salary>
+    </person>
+</persons>
