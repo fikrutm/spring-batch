@@ -2,6 +2,7 @@ package com.example.batch
 
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
+import org.springframework.batch.core.JobParametersBuilder
 import org.springframework.batch.test.JobLauncherTestUtils
 import org.springframework.batch.test.context.SpringBatchTest
 import org.springframework.beans.factory.annotation.Autowired
@@ -16,7 +17,15 @@ class PersonSalaryJobTest {
 
     @Test
     fun `job stages all persons, sums salary, and exports IT-only persons`() {
-        val jobExecution = jobLauncherTestUtils.launchJob()
+        // Launched with explicitly empty JobParameters (rather than the no-arg
+        // launchJob(), which adds its own uniqueness parameter to dodge
+        // JobInstanceAlreadyCompleteException across repeated test runs) so this
+        // test isn't coupled to JobLauncherTestUtils' internal behavior - and so
+        // it also exercises the "zero parameters, both inputFile/outputFile
+        // omitted, everything falls back to app.*.resource defaults" path that
+        // the composite JobParametersValidator (allow-list + semantic checks)
+        // must accept.
+        val jobExecution = jobLauncherTestUtils.launchJob(JobParametersBuilder().toJobParameters())
 
         assertThat(jobExecution.exitStatus.exitCode).isEqualTo(ExitCodes.COMPLETED_WITH_SKIPS)
 
@@ -37,5 +46,27 @@ class PersonSalaryJobTest {
         assertThat(ranSteps).containsSequence(
             "validateInputStep", "personStep", "notifyOnSkipsStep", "salarySummaryStep", "exportItPersonsStep"
         )
+    }
+
+    @Test
+    fun `inputFile JobParameter overrides the default input file via the JobScope bean`() {
+        val params = JobParametersBuilder()
+            .addString("inputFile", "classpath:input/persons-high-invalid-rate.xml")
+            .toJobParameters()
+
+        val jobExecution = jobLauncherTestUtils.launchJob(params)
+
+        // persons-high-invalid-rate.xml's first chunk is 3/3 invalid (100% skip
+        // ratio), which exceeds the default 50% threshold - PersonChunkListener's
+        // circuit breaker stops the job right there.
+        assertThat(jobExecution.exitStatus.exitCode).isEqualTo("STOPPED")
+
+        val personStepExecution = jobExecution.stepExecutions.first { it.stepName == "personStep" }
+        assertThat(personStepExecution.readCount).isEqualTo(3)
+        assertThat(personStepExecution.skipCount).isEqualTo(3)
+
+        // The job stopped before ever reaching these steps.
+        val ranSteps = jobExecution.stepExecutions.map { it.stepName }
+        assertThat(ranSteps).doesNotContain("salarySummaryStep", "exportItPersonsStep")
     }
 }

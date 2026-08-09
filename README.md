@@ -235,15 +235,125 @@ traps worth knowing about generally, not just for this project:
   (`StaxEventItemWriter` specifically NPEs trying to flush an
   already-nulled `Writer`). Every `@Bean`-declared `ItemStream` in this
   project (`personItemReader`, `itPersonItemReader`, `itPersonItemWriter`)
-  uses `@Bean(destroyMethod = "")` to opt out of that auto-inference -
-  Spring Batch's own reference docs call this out as required whenever you
-  expose an `ItemStream` as a plain bean rather than through `@StepScope`.
+  uses `@Bean(destroyMethod = "")` **alongside** `@StepScope` to opt out of
+  that auto-inference - see the next section for why `@StepScope` alone
+  doesn't make this unnecessary.
+
+## @JobScope and @StepScope
+
+Every reader/writer/tasklet bean in `BatchConfig` now carries a deliberate,
+justified scope - `@JobScope`, `@StepScope`, or (just as deliberately)
+neither. The rule of thumb used throughout:
+
+| Scope | Use when... | In this project |
+|---|---|---|
+| *(none - singleton)* | The bean is stateless, or its only state is a shared, thread-safe resource (a `DataSource`) | `personItemWriter`, `SalarySummaryTasklet`, `NotifyOnSkipsTasklet`, all the listeners |
+| `@StepScope` | The bean implements `ItemStream` and holds per-execution-attempt state (an open file handle, a live DB cursor, a saved read position) | `personItemReader`, `itPersonItemReader`, `itPersonItemWriter` |
+| `@JobScope` | The bean needs to resolve something once per Job execution (often from `JobParameters`, only knowable once the job has actually started) and share that single resolved value across *multiple* Steps | `inputResource`, `outputResource` |
+
+**Why `@StepScope` is correct independently of JobParameters**: a plain
+singleton `StaxEventItemReader` would be the *same Java object* across every
+execution attempt of `personStep` for the life of the application. On a
+genuine restart, Spring Batch creates a fresh `StepExecution` and expects a
+reader whose internal state hasn't already been consumed or closed by the
+previous (failed) attempt, so it can correctly re-seed itself from the
+persisted `ExecutionContext`. `@StepScope` gives every execution attempt its
+own fresh instance; a singleton can't.
+
+**Why `@JobScope` (not `@StepScope`) for `inputResource`/`outputResource`**:
+`validateInputStep`'s tasklet and `personStep`'s reader both need to agree on
+the *same* resolved input file for a given job run - that's a per-job, not
+per-step, concern. Job-scoping resolves it once and shares that single
+instance across both steps, rather than each step independently re-resolving
+it (and risking disagreement if the underlying property/parameter ever
+changed mid-run, however unlikely).
+
+**Why this needed `JobParameters` at all**: `@Value("${app.input.resource}")`
+resolves from Spring's `Environment`, which is fully known at application
+startup - a plain singleton bean can read it eagerly. `JobParameters`,
+by contrast, are only known once a specific `JobExecution` has actually been
+launched - they can't be resolved at application-startup time. That's the
+whole reason `@JobScope`/`@StepScope` beans are built lazily via a proxy:
+`inputResource`/`outputResource` need to defer their real creation until a
+Job is actually running and its parameters are known, which a normal eager
+singleton bean can't do.
+
+## Optional vs required JobParameters
+
+`inputFile` and `outputFile` are **optional** JobParameters: launch the job
+with neither, and everything falls back to the `app.input.resource`/
+`app.output.resource` properties. But "optional" doesn't mean "unvalidated" -
+this project validates them in two distinct, composed layers, run in order
+via `CompositeJobParametersValidator` (`BatchConfig.jobParametersValidator`):
+
+1. **Structural** (`DefaultJobParametersValidator`, built into Spring Batch)
+   — *are the right keys present/absent?*
+   ```kotlin
+   DefaultJobParametersValidator(
+       arrayOf<String>(),                   // requiredKeys
+       arrayOf("inputFile", "outputFile")   // optionalKeys
+   )
+   ```
+   - `requiredKeys` is empty here: the job runs fine with zero parameters.
+     If this job genuinely needed one (say, a mandatory `asOfDate` for a
+     date-partitioned extract), it would go in `requiredKeys`, and
+     `DefaultJobParametersValidator` throws `JobParametersInvalidException`
+     immediately - before any step runs - if it's missing.
+   - `optionalKeys`, once set to a non-null array, turns validation into an
+     **allow-list**: any key that's neither required nor optional fails
+     validation too. This is the easy-to-miss part: without setting
+     `optionalKeys` at all, Spring Batch only ever checks that required keys
+     are present - it happily accepts and silently ignores any other keys,
+     including a typo like `--inptFile=...` on the command line. You'd get
+     no error, no warning, and a job that quietly ran against the *default*
+     input file instead of the one you meant to specify - a classic footgun
+     with optional, late-bound parameters. Setting `optionalKeys` closes
+     that gap: a typo now fails fast, loudly, before the job starts.
+
+2. **Semantic** (`PersonSalaryJobParametersValidator`, this project's own) —
+   *if a key IS present, is its value sensible?* Checks that `inputFile`
+   isn't blank and starts with `classpath:` or `file:`; that `outputFile`
+   isn't blank and starts with `file:` specifically (it must be writable,
+   so a `classpath:` output would fail confusingly later, deep inside
+   `StaxEventItemWriter`, if we let it through here). Absent is still fine
+   for both - only a *supplied* value gets checked.
+
+Keeping these as two separate, composed validators (rather than one big
+validator doing both jobs) means each stays simple, and each is
+independently unit-testable without a Spring context -
+`PersonSalaryJobParametersValidatorTest` tests the semantic layer directly
+against plain `JobParameters` objects.
+
+**Try it**:
+```bash
+# Valid override - runs against the "many invalid records" sample instead.
+./gradlew bootRun --args='--inputFile=classpath:input/persons-high-invalid-rate.xml'
+
+# Typo - caught immediately by the allow-list layer, job never starts.
+./gradlew bootRun --args='--inptFile=classpath:input/persons.xml'
+
+# Bad value - caught by the semantic layer.
+./gradlew bootRun --args='--outputFile=classpath:not-writable.xml'
+```
+
+One more distinction worth knowing: a `JobParameter` (`--inputFile=...`) and
+a Spring property override (`--app.input.resource=...`) can both change what
+file gets read, but they're not equivalent. `JobParameters` are part of a
+`JobInstance`'s identity in Spring Batch's own job repository - launching
+with a *different* `inputFile` value is, by Spring Batch's definition, a
+different logical run, tracked and restartable independently. A property
+override changes Spring's configuration but is invisible to Spring Batch's
+own bookkeeping - it's the same `JobInstance` either way. Prefer
+`JobParameters` when the input genuinely varies per run and you want that
+run tracked as its own restartable unit of work; the property is more for
+"this environment always processes a different file than that environment."
 
 ## Other best practices baked in
 
-- **`JobParametersValidator`** (`PersonSalaryJobParametersValidator`) — fails
-  before a `JobExecution` is even created if launch parameters are invalid,
-  rather than discovering the problem mid-run.
+- **Composite, layered `JobParametersValidator`** — see "Optional vs required
+  JobParameters" above for the full writeup; fails before a `JobExecution` is
+  even created if launch parameters are invalid, rather than discovering the
+  problem mid-run.
 - **Skip-ratio circuit breaker vs. hard `skipLimit`** — `skipLimit(20)` is a
   blunt ceiling that turns the whole job `FAILED` once exceeded. The ratio
   check in `PersonChunkListener` catches "something's structurally wrong
@@ -287,7 +397,7 @@ src/main/kotlin/com/example/batch/
 │   ├── ValidateInputFileTasklet.kt    Fail-fast precondition check
 │   ├── SalarySummaryTasklet.kt        Aggregation - the actual fix requested
 │   └── NotifyOnSkipsTasklet.kt        ExitStatus-driven conditional step
-├── validation/PersonSalaryJobParametersValidator.kt
+├── validation/PersonSalaryJobParametersValidator.kt   Semantic checks (see composite validator)
 ├── listener/
 │   ├── JobCompletionListener.kt       Pure observer: logs + enriches ExitStatus
 │   ├── PersonStepListener.kt          Step ExitStatus override (bug fixed)
@@ -296,7 +406,7 @@ src/main/kotlin/com/example/batch/
 │   ├── PersonItemProcessListener.kt
 │   ├── PersonItemWriteListener.kt
 │   └── PersonSkipListener.kt
-└── config/BatchConfig.kt              Steps, JdbcBatchItemWriter, job flow
+└── config/BatchConfig.kt              Steps, @JobScope/@StepScope beans, job flow, validator
 
 src/main/resources/
 ├── application.yml
@@ -310,7 +420,8 @@ src/main/resources/
 src/test/kotlin/com/example/batch/
 ├── PersonSalaryJobTest.kt
 ├── tasklet/ValidateInputFileTaskletTest.kt
-└── config/PersonXmlReaderTest.kt
+├── config/PersonXmlReaderTest.kt
+└── validation/PersonSalaryJobParametersValidatorTest.kt
 ```
 
 ## What you'll see in the logs (default run)

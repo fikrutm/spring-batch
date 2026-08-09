@@ -18,6 +18,10 @@ import com.example.batch.validation.PersonSalaryJobParametersValidator
 import org.springframework.batch.core.ExitStatus
 import org.springframework.batch.core.Job
 import org.springframework.batch.core.Step
+import org.springframework.batch.core.configuration.annotation.JobScope
+import org.springframework.batch.core.configuration.annotation.StepScope
+import org.springframework.batch.core.job.CompositeJobParametersValidator
+import org.springframework.batch.core.job.DefaultJobParametersValidator
 import org.springframework.batch.core.job.builder.JobBuilder
 import org.springframework.batch.core.repository.JobRepository
 import org.springframework.batch.core.step.builder.StepBuilder
@@ -29,10 +33,12 @@ import org.springframework.batch.item.xml.StaxEventItemReader
 import org.springframework.batch.item.xml.StaxEventItemWriter
 import org.springframework.batch.item.xml.builder.StaxEventItemReaderBuilder
 import org.springframework.batch.item.xml.builder.StaxEventItemWriterBuilder
+import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.core.io.Resource
+import org.springframework.core.io.ResourceLoader
 import org.springframework.core.io.WritableResource
 import org.springframework.jdbc.core.RowMapper
 import org.springframework.oxm.jaxb.Jaxb2Marshaller
@@ -45,6 +51,47 @@ class BatchConfig {
     companion object {
         private const val CHUNK_SIZE = 3
         private const val SKIP_LIMIT = 20
+    }
+
+    // ---------------------------------------------------------------------
+    // Shared, per-JOB-EXECUTION resources. @JobScope: resolved once per Job
+    // execution (not per Step), and shared by every Step in that execution -
+    // exactly what's needed here, since both validateInputStep's tasklet and
+    // personStep's reader must agree on the SAME input file for a given run.
+    //
+    // Each prefers an actual Spring Batch JobParameter (late-bound - only
+    // resolvable once a JobExecution exists, which is why this can't be a
+    // plain eager singleton) over the environment-property default. See
+    // PersonSalaryJobParametersValidator / the composite validator below for
+    // how "inputFile"/"outputFile" are validated as OPTIONAL parameters.
+    // ---------------------------------------------------------------------
+    @Bean
+    @JobScope
+    fun inputResource(
+        @Value("#{jobParameters['inputFile']}") jobParamInputFile: String?,
+        @Value("\${app.input.resource:classpath:input/persons.xml}") defaultInputResource: Resource,
+        resourceLoader: ResourceLoader
+    ): Resource {
+        return if (!jobParamInputFile.isNullOrBlank()) {
+            resourceLoader.getResource(jobParamInputFile)
+        } else {
+            defaultInputResource
+        }
+    }
+
+    @Bean
+    @JobScope
+    fun outputResource(
+        @Value("#{jobParameters['outputFile']}") jobParamOutputFile: String?,
+        @Value("\${app.output.resource:file:output/person_it_only.xml}") defaultOutputResource: WritableResource,
+        resourceLoader: ResourceLoader
+    ): WritableResource {
+        if (jobParamOutputFile.isNullOrBlank()) {
+            return defaultOutputResource
+        }
+        // PersonSalaryJobParametersValidator already rejects a non-"file:" outputFile
+        // before the job even starts, so this cast is safe by the time we get here.
+        return resourceLoader.getResource(jobParamOutputFile) as WritableResource
     }
 
     // ---------------------------------------------------------------------
@@ -66,18 +113,22 @@ class BatchConfig {
     // Step 2: the main chunk-oriented read/validate/write step.
     // ---------------------------------------------------------------------
     /**
-     * `destroyMethod = ""` disables Spring's automatic destroy-method
-     * inference. Without it, the container detects StaxEventItemReader's
-     * public `close()` method and invokes it again at ApplicationContext
-     * shutdown - but Spring Batch's own step lifecycle already called
-     * `close()` once at the end of personStep, which resets internal state.
-     * The second, redundant close then throws. Any `@Bean`-declared
-     * ItemStream (reader or writer) needs this - see itPersonItemReader and
-     * itPersonItemWriter below for the same fix.
+     * `@StepScope` (not just `destroyMethod = ""`) is the textbook-correct
+     * fix here: it gives every Step execution attempt a FRESH
+     * StaxEventItemReader instance instead of one shared singleton. That
+     * matters independently of JobParameters: on a genuine restart, Spring
+     * Batch creates a new StepExecution and needs a reader whose internal
+     * state hasn't already been consumed/closed by a previous attempt, so it
+     * can be correctly re-seeded from the persisted ExecutionContext (read
+     * count, etc). `destroyMethod = ""` is still needed alongside it: the
+     * scoped-proxy bean registered under this name is itself a container
+     * singleton, and would otherwise be double-closed at shutdown the same
+     * way the unscoped version was.
      */
     @Bean(destroyMethod = "")
+    @StepScope
     fun personItemReader(
-        @Value("\${app.input.resource:classpath:input/persons.xml}") inputResource: Resource
+        @Qualifier("inputResource") inputResource: Resource
     ): StaxEventItemReader<Person> {
         val marshaller = Jaxb2Marshaller().apply {
             setClassesToBeBound(Person::class.java)
@@ -98,6 +149,11 @@ class BatchConfig {
      * genuinely restart-safe: already-committed rows stay committed, and
      * SalarySummaryTasklet re-derives the total from this table rather than
      * from fragile in-memory state.
+     *
+     * Deliberately NOT @StepScope: JdbcBatchItemWriter doesn't implement
+     * ItemStream and holds no per-execution state beyond the shared,
+     * thread-safe DataSource - a single container-managed singleton is
+     * correct and simpler.
      */
     @Bean
     fun personItemWriter(dataSource: DataSource): JdbcBatchItemWriter<Person> {
@@ -178,7 +234,13 @@ class BatchConfig {
     // write them to person_it_only.xml. Runs after salarySummaryStep, so it
     // only ever sees a fully staged table (personStep genuinely completed).
     // ---------------------------------------------------------------------
+    /**
+     * @StepScope for the same reason as personItemReader: JdbcCursorItemReader
+     * holds a live, open ResultSet cursor as internal state, which must not be
+     * shared/reused across separate step execution attempts.
+     */
     @Bean(destroyMethod = "")
+    @StepScope
     fun itPersonItemReader(dataSource: DataSource): JdbcCursorItemReader<Person> {
         val rowMapper = RowMapper<Person> { rs, _ ->
             Person(
@@ -197,9 +259,14 @@ class BatchConfig {
             .build()
     }
 
+    /**
+     * @StepScope for the same reason as personItemReader: StaxEventItemWriter
+     * holds an open file handle as internal state.
+     */
     @Bean(destroyMethod = "")
+    @StepScope
     fun itPersonItemWriter(
-        @Value("\${app.output.resource:file:output/person_it_only.xml}") outputResource: WritableResource
+        @Qualifier("outputResource") outputResource: WritableResource
     ): StaxEventItemWriter<Person> {
         val marshaller = Jaxb2Marshaller().apply {
             setClassesToBeBound(Person::class.java)
@@ -240,6 +307,35 @@ class BatchConfig {
     }
 
     // ---------------------------------------------------------------------
+    // Job parameter validation: two layers, run in order.
+    //  1) DefaultJobParametersValidator - structural: are the RIGHT keys
+    //     present/absent? requiredKeys=[] means the job runs fine with zero
+    //     parameters (using the classpath:/file: defaults). optionalKeys
+    //     turns this into an ALLOW-LIST: any OTHER key - e.g. a typo like
+    //     --inptFile=... on the command line - fails validation immediately
+    //     instead of being silently ignored. Silently-ignored typos are the
+    //     classic footgun with optional, late-bound JobParameters.
+    //  2) PersonSalaryJobParametersValidator - semantic: if inputFile/
+    //     outputFile ARE present, are their VALUES sensible (non-blank,
+    //     correct resource prefix)? See that class for more detail.
+    // ---------------------------------------------------------------------
+    @Bean
+    fun jobParametersValidator(customValidator: PersonSalaryJobParametersValidator): CompositeJobParametersValidator {
+        val allowListValidator = DefaultJobParametersValidator(
+            arrayOf<String>(),                    // requiredKeys: none
+            arrayOf("inputFile", "outputFile")    // optionalKeys: the only two extra keys allowed
+        ).apply { afterPropertiesSet() }
+
+        return CompositeJobParametersValidator().apply {
+            setValidators(listOf(allowListValidator, customValidator))
+            // Spring also calls this automatically since this bean implements
+            // InitializingBean, but calling it here fails fast if the
+            // validator list is ever misconfigured, rather than only at first use.
+            afterPropertiesSet()
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Job: conditional flow driven by ExitStatus, plus a JobParametersValidator
     // and an explicit, restart-aware STOPPED transition.
     // ---------------------------------------------------------------------
@@ -252,7 +348,7 @@ class BatchConfig {
         salarySummaryStep: Step,
         exportItPersonsStep: Step,
         jobCompletionListener: JobCompletionListener,
-        jobParametersValidator: PersonSalaryJobParametersValidator
+        jobParametersValidator: CompositeJobParametersValidator
     ): Job {
         return JobBuilder("personSalaryJob", jobRepository)
             .validator(jobParametersValidator)

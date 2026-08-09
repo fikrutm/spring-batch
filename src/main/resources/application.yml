@@ -33,13 +33,24 @@ spring:
 
 app:
   input:
-    # Override on the command line to try the STOPPED demo, e.g.:
+    # Property-based default, used when no "inputFile" JobParameter is given
+    # (see BatchConfig's @JobScope inputResource bean). Override on the
+    # command line to try the STOPPED demo, e.g.:
     # --app.input.resource=classpath:input/persons-high-invalid-rate.xml
+    #
+    # Alternatively, pass an actual Spring Batch JobParameter instead, which
+    # takes precedence: --inputFile=classpath:input/persons-high-invalid-rate.xml
+    # The difference: a JobParameter is part of JobInstance identity and is
+    # recorded in the Batch job history; an app.input.resource override is
+    # just a Spring config value the framework never sees. See the README's
+    # "Optional vs required JobParameters" section for more.
     resource: classpath:input/persons.xml
   output:
     # Where exportItPersonsStep writes IT-department persons after they're
     # staged in the `person` table. Must be a writable (file:) location -
-    # unlike the input, this can't be a classpath: resource.
+    # unlike the input, this can't be a classpath: resource. Same
+    # property-vs-JobParameter distinction as above: --outputFile=file:...
+    # takes precedence over this property.
     resource: file:output/person_it_only.xml
   batch:
     # Fraction (0.0-1.0) of skipped-to-read records above which PersonChunkListener
